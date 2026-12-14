@@ -1,6 +1,6 @@
 // File: Plugins/DangerAlert/src/DangerAlert.cpp
 //
-// DangerAlert — POEFixer Plugin SDK v6
+// DangerAlert v1.0.1 — POEFixer Plugin SDK v6
 //
 // Real-time danger overlay for Path of Exile 2 (1.0+):
 //   1. Hostile Projectiles: tracks incoming enemy/boss projectiles with markers
@@ -64,8 +64,6 @@ std::string ToLowerAscii(const std::string& s) {
     return out;
 }
 
-// Extracts a short readable name from a metadata path, e.g.
-// "Metadata/Projectiles/Boss/FireballOrb" -> "FireballOrb"
 std::string ShortPathName(const std::string& path) {
     if (path.empty()) return {};
     size_t slash = path.find_last_of("/\\");
@@ -157,14 +155,21 @@ public:
         m_s.Load(DirectoryPath());
         RebuildKeywordCache();
         ClearTracking();
-        ctx()->Log.Info("DangerAlert 1.0.0 enabled");
+
+        // CRITICAL: POEFixer classifies projectiles and spell/effect entities as
+        // EntityState::Useless and omits them from Entities.Enumerate() unless
+        // SetIncludeSleepingEntities(true) is requested.
+        ctx()->Overlay.SetIncludeSleepingEntities(true);
+
+        ctx()->Log.Info("DangerAlert 1.0.1 enabled");
     }
 
     void OnDisable() override {
+        ctx()->Overlay.SetIncludeSleepingEntities(false);
         SaveSettings();
         ClearTracking();
         m_discovery.clear();
-        ctx()->Log.Info("DangerAlert 1.0.0 disabled");
+        ctx()->Log.Info("DangerAlert 1.0.1 disabled");
     }
 
     void SaveSettings() override {
@@ -218,7 +223,7 @@ public:
             dirty |= ImGui::SliderFloat("Hazard outline width (px)##da_haz_w", &m_s.HazardThicknessPx, 1.0f, 6.0f, "%.1f px");
             dirty |= ImGui::ColorEdit4("Hazard colour##da_haz_col", &m_s.HazardColor.x);
 
-            if (m_kwBufInit == false) {
+            if (!m_kwBufInit) {
                 std::strncpy(m_kwBuf, m_s.CustomHazardKeywords.c_str(), sizeof(m_kwBuf) - 1);
                 m_kwBuf[sizeof(m_kwBuf) - 1] = '\0';
                 m_kwBufInit = true;
@@ -258,10 +263,21 @@ public:
             }
         }
 
-        if (ImGui::CollapsingHeader("Diagnostics & Live Discovery")) {
-            ImGui::Text("Tracked now: %zu projectiles, %zu bosses/rares, %zu hazards (last scan: %.2f ms)",
-                        m_projectiles.size(), m_monsters.size(), m_hazards.size(), m_lastScanMs);
-            ImGui::Checkbox("Discover nearby projectiles / boss animations / hazards##da_disc", &m_discoverEnabled);
+        if (ImGui::CollapsingHeader("Diagnostics & Live Discovery", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Text("State: InGame=%d  Foreground=%d  Town=%d  ScanEntities=%d  LastScan=%.2f ms",
+                        ctx()->Game.IsInGame() ? 1 : 0,
+                        ctx()->Game.IsForeground() ? 1 : 0,
+                        ctx()->Game.IsTownOrHideout() ? 1 : 0,
+                        m_lastScanEntityCount,
+                        m_lastScanMs);
+            ImGui::Text("Tracked: %zu projectiles, %zu bosses/rares, %zu hazards | Drawn last frame: %dP / %dM / %dH",
+                        m_projectiles.size(), m_monsters.size(), m_hazards.size(),
+                        m_drawnProj, m_drawnMonsters, m_drawnHazards);
+
+            ImGui::Checkbox("Test ring on player (verify overlay draws)##da_test_ring", &m_testRingOnPlayer);
+            ImGui::Checkbox("Discover nearby projectiles / bosses / hazards##da_disc", &m_discoverEnabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("Log ALL nearby paths##da_disc_all", &m_discoverAll);
             ImGui::SameLine();
             if (ImGui::Button("Clear list##da_disc_clr")) {
                 m_discovery.clear();
@@ -269,14 +285,14 @@ public:
 
             if (m_discoverEnabled) {
                 if (m_discovery.empty()) {
-                    ImGui::TextDisabled("Nothing seen yet. Fight a boss or rare to populate.");
+                    ImGui::TextDisabled("Nothing seen yet. Enter a combat zone to populate.");
                 } else if (ImGui::BeginTable("##da_disc_tbl", 4,
                                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
                                              ImVec2(0.0f, 220.0f))) {
-                    ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 72.0f);
-                    ImGui::TableSetupColumn("React", ImGuiTableColumnFlags_WidthFixed, 44.0f);
-                    ImGui::TableSetupColumn("Anim / Flags", ImGuiTableColumnFlags_WidthFixed, 160.0f);
+                    ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+                    ImGui::TableSetupColumn("React", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+                    ImGui::TableSetupColumn("Anim / Flags", ImGuiTableColumnFlags_WidthFixed, 175.0f);
                     ImGui::TableSetupColumn("Metadata Path", ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableHeadersRow();
                     for (const auto& kv : m_discovery) {
@@ -306,6 +322,10 @@ public:
     }
 
     void DrawUI() override {
+        m_drawnProj = 0;
+        m_drawnMonsters = 0;
+        m_drawnHazards = 0;
+
         if (!HostCompatible()) return;
         if (!ctx()->Game.IsInGame()) return;
         if (m_s.OnlyWhenForeground && !ctx()->Game.IsForeground()) return;
@@ -323,24 +343,40 @@ public:
             ClearTracking();
         }
 
+        const float conv = ResolveWorldToGrid();
+
         // Periodic entity discovery scan
         const auto now = std::chrono::steady_clock::now();
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastScanTime).count();
         if (elapsedMs >= m_s.ScanIntervalMs) {
             m_lastScanTime = now;
-            RunEntityScan();
+            RunEntityScan(conv);
         }
 
-        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        ImDrawList* dl = ImGui::GetForegroundDrawList();
+        if (!dl) dl = ImGui::GetBackgroundDrawList();
         if (!dl) return;
 
-        const float conv = ResolveWorldToGrid();
         const float timeSec = std::chrono::duration<float>(now.time_since_epoch()).count();
+
+        if (m_testRingOnPlayer) {
+            const PluginSDK::Entity player = ctx()->Entities.GetPlayer();
+            if (player.IsValid) {
+                float px = player.WorldX;
+                float py = player.WorldY;
+                float pz = player.WorldZ;
+                if (player.Components.Render != 0) {
+                    const PluginSDK::Render pr = ctx()->Components.ReadRender(player.Components.Render);
+                    if (pr.Valid) { px = pr.WorldX; py = pr.WorldY; pz = pr.WorldZ; }
+                }
+                DrawWorldCircle(dl, px, py, pz, 120.0f, ImVec4(0.1f, 1.0f, 0.3f, 0.95f), 3.0f, true);
+            }
+        }
 
         if (m_s.HazardsEnabled) {
             RenderHazards(dl, timeSec);
         }
-        if (m_s.BossSkillsEnabled || m_s.RareSkillsEnabled) {
+        if (m_s.BossSkillsEnabled || m_s.RareSkillsEnabled || m_discoverEnabled) {
             RenderMonsterSkills(dl, conv, timeSec);
         }
         if (m_s.ProjectilesEnabled) {
@@ -354,6 +390,7 @@ private:
         uintptr_t   RenderAddr = 0;
         uintptr_t   PositionedAddr = 0;
         float       X = 0.0f, Y = 0.0f, Z = 0.0f;
+        bool        HasPos = false;
         float       VelX = 0.0f, VelY = 0.0f;
         bool        HasVelocity = false;
         std::string Label;
@@ -378,6 +415,7 @@ private:
         uint32_t    Id = 0;
         uintptr_t   RenderAddr = 0;
         float       X = 0.0f, Y = 0.0f, Z = 0.0f;
+        bool        HasPos = false;
         float       VelX = 0.0f, VelY = 0.0f;
         bool        HasVelocity = false;
         std::string Label;
@@ -393,6 +431,9 @@ private:
     };
 
     void ClearTracking() {
+        for (const auto& kv : m_projectiles) ctx()->Entities.Unwatch(kv.first);
+        for (const auto& kv : m_monsters)    ctx()->Entities.Unwatch(kv.first);
+        for (const auto& kv : m_hazards)     ctx()->Entities.Unwatch(kv.first);
         m_projectiles.clear();
         m_monsters.clear();
         m_hazards.clear();
@@ -415,13 +456,13 @@ private:
     }
 
     bool IsFriendlyEntity(const PluginSDK::Entity& e) const {
-        if (e.Reaction == 1) return true;
         if (e.EntityState == PluginSDK::EntityState::MonsterFriendly) return true;
         if (e.Components.Positioned != 0) {
             const PluginSDK::Positioned pos = ctx()->Components.ReadPositioned(e.Components.Positioned);
-            if (pos.Valid && pos.IsFriendly) return true;
+            if (pos.Valid) return pos.IsFriendly;
         }
-        return false;
+        // Fallback when Positioned component wasn't populated: faction 1 is friendly
+        return (e.Reaction == 1);
     }
 
     void RecordDiscovery(const char* kind, const std::string& path, int reaction,
@@ -429,7 +470,7 @@ private:
         if (!m_discoverEnabled || path.empty()) return;
         auto it = m_discovery.find(path);
         if (it == m_discovery.end()) {
-            if (m_discovery.size() >= 250) return;
+            if (m_discovery.size() >= 300) return;
             DiscoveryEntry d;
             d.Kind = kind;
             d.Path = path;
@@ -443,24 +484,27 @@ private:
         }
     }
 
-    void RunEntityScan() {
+    void RunEntityScan(float conv) {
         const auto t0 = std::chrono::steady_clock::now();
         ++m_scanSeq;
+        int totalSeen = 0;
 
         const PluginSDK::Entity player = ctx()->Entities.GetPlayer();
-        const bool havePlayer = player.IsValid;
-        const float px = player.WorldX;
-        const float py = player.WorldY;
+        float px = player.WorldX;
+        float py = player.WorldY;
+        if (player.IsValid && px == 0.0f && py == 0.0f) {
+            px = player.GridPositionX * conv;
+            py = player.GridPositionY * conv;
+        }
+        const bool havePlayer = player.IsValid && (px != 0.0f || py != 0.0f);
         const float maxRangeSq = m_s.MaxRangeWorld * m_s.MaxRangeWorld;
 
         ctx()->Entities.Enumerate([&](const PluginSDK::Entity& e) -> bool {
+            ++totalSeen;
             if (!e.IsValid || e.IsSleeping) return true;
-            if (e.EntityState == PluginSDK::EntityState::Useless ||
-                e.EntityState == PluginSDK::EntityState::MonsterFriendly) {
-                return true;
-            }
+            if (e.EntityState == PluginSDK::EntityState::MonsterFriendly) return true;
 
-            // Fast skip for non-combat entity types
+            // Fast skip for clearly non-combat entity types
             switch (e.EntityType) {
                 case PluginSDK::EntityType::Chest:
                 case PluginSDK::EntityType::NPC:
@@ -476,49 +520,70 @@ private:
                     break;
             }
 
-            if (havePlayer) {
-                const float dx = e.WorldX - px;
-                const float dy = e.WorldY - py;
+            // Resolve entity coordinates cleanly (do NOT drop entities whose WorldX/Y is still 0)
+            float ex = e.WorldX;
+            float ey = e.WorldY;
+            if (ex == 0.0f && ey == 0.0f && (e.GridPositionX != 0.0f || e.GridPositionY != 0.0f)) {
+                ex = e.GridPositionX * conv;
+                ey = e.GridPositionY * conv;
+            }
+            const bool havePos = (ex != 0.0f || ey != 0.0f);
+            if (havePlayer && havePos) {
+                const float dx = ex - px;
+                const float dy = ey - py;
                 if (dx * dx + dy * dy > maxRangeSq) return true;
             }
 
-            // 1. Bosses (Rarity 3) & Rares (Rarity 2)
+            // 1. Bosses (Rarity 3) & Rares (Rarity 2) — do NOT require Components.Actor != 0 yet;
+            //    Watch(e.Id) ensures the host keeps Actor/Render/Life populated.
             if (e.EntityType == PluginSDK::EntityType::Monster) {
                 if (e.Rarity >= 2 &&
                     e.EntityState != PluginSDK::EntityState::PinnacleBossHidden &&
-                    (e.MaxHP <= 0 || e.CurrentHP > 0) &&
-                    e.Reaction != 1 &&
-                    e.Components.Actor != 0) {
+                    (e.MaxHP <= 0 || e.CurrentHP > 0)) {
                     const bool wantThis = (e.Rarity >= 3 && m_s.BossSkillsEnabled) ||
                                           (e.Rarity == 2 && m_s.RareSkillsEnabled);
-                    if (wantThis || m_discoverEnabled) {
-                        if (!IsFriendlyEntity(e)) {
-                            auto& m = m_monsters[e.Id];
-                            if (m.Id == 0) {
-                                m.Id = e.Id;
-                                m.Path = WideToAscii(e.Path);
-                                m.Label = ShortPathName(m.Path);
+                    if ((wantThis || m_discoverEnabled) && !IsFriendlyEntity(e)) {
+                        auto it = m_monsters.find(e.Id);
+                        if (it == m_monsters.end()) {
+                            if (static_cast<int>(m_monsters.size()) < m_s.MaxMonsters) {
+                                ctx()->Entities.Watch(e.Id);
+                                TrackedMonster m;
+                                m.Id           = e.Id;
+                                m.Path         = WideToAscii(e.Path);
+                                m.Label        = ShortPathName(m.Path);
+                                m.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
+                                m.ActorAddr    = e.Components.Actor;
+                                m.LifeAddr     = e.Components.Life;
+                                m.Rarity       = e.Rarity;
+                                m.X            = ex;
+                                m.Y            = ey;
+                                m.Z            = e.WorldZ;
+                                m.TerrainH     = e.TerrainHeight;
+                                m.ModelBoundsZ = e.ModelBoundsZ;
+                                m.LastSeenScan = m_scanSeq;
+                                m_monsters.emplace(e.Id, std::move(m));
                             }
-                            m.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
-                            m.ActorAddr    = e.Components.Actor;
-                            m.LifeAddr     = e.Components.Life;
+                        } else {
+                            TrackedMonster& m = it->second;
+                            if (e.Components.Render) m.RenderAddr = e.Components.Render;
+                            else if (e.RenderComponentAddress && !m.RenderAddr) m.RenderAddr = e.RenderComponentAddress;
+                            if (e.Components.Actor)  m.ActorAddr  = e.Components.Actor;
+                            if (e.Components.Life)   m.LifeAddr   = e.Components.Life;
                             m.Rarity       = e.Rarity;
-                            m.X            = e.WorldX;
-                            m.Y            = e.WorldY;
-                            m.Z            = e.WorldZ;
-                            m.TerrainH     = e.TerrainHeight;
-                            m.ModelBoundsZ = e.ModelBoundsZ;
                             m.LastSeenScan = m_scanSeq;
                         }
                     }
                 }
-                // Fall through: some monsters ARE volatile/bomb objects (e.g. VolatileCore, BloodVolatile)
             }
 
             if (e.Path.empty()) return true;
             const std::string pathLow = WideToLowerAscii(e.Path);
 
-            // 2. Hostile Projectiles
+            if (m_discoverEnabled && m_discoverAll) {
+                RecordDiscovery("Entity", WideToAscii(e.Path), e.Reaction);
+            }
+
+            // 2. Hostile Projectiles (note: POEFixer marks projectiles as EntityState::Useless!)
             if (m_s.ProjectilesEnabled &&
                 (pathLow.find("/projectiles/") != std::string::npos ||
                  pathLow.find("projectile") != std::string::npos)) {
@@ -526,19 +591,22 @@ private:
                     auto it = m_projectiles.find(e.Id);
                     if (it == m_projectiles.end()) {
                         if (static_cast<int>(m_projectiles.size()) < m_s.MaxProjectiles) {
+                            ctx()->Entities.Watch(e.Id);
                             TrackedProjectile p;
                             p.Id             = e.Id;
                             p.RenderAddr     = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
                             p.PositionedAddr = e.Components.Positioned;
-                            p.X              = e.WorldX;
-                            p.Y              = e.WorldY;
+                            p.X              = ex;
+                            p.Y              = ey;
                             p.Z              = e.WorldZ;
+                            p.HasPos         = havePos;
                             p.Label          = ShortPathName(WideToAscii(e.Path));
                             p.LastSeenScan   = m_scanSeq;
                             m_projectiles.emplace(e.Id, std::move(p));
                         }
                     } else {
-                        it->second.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
+                        if (e.Components.Render) it->second.RenderAddr = e.Components.Render;
+                        else if (e.RenderComponentAddress && !it->second.RenderAddr) it->second.RenderAddr = e.RenderComponentAddress;
                         it->second.LastSeenScan = m_scanSeq;
                     }
                     RecordDiscovery("Projectile", WideToAscii(e.Path), e.Reaction);
@@ -558,7 +626,6 @@ private:
                                                  e.EntityType != PluginSDK::EntityType::Monster &&
                                                  e.Reaction < 0);
                     if (isDeliriumBomb || isKeywordMatch || isTimedHostile) {
-                        // Avoid duplicating normal living rare/unique monsters unless explicitly volatile/bomb
                         if (e.EntityType == PluginSDK::EntityType::Monster &&
                             e.Rarity >= 2 && !isDeliriumBomb &&
                             pathLow.find("volatile") == std::string::npos &&
@@ -569,18 +636,21 @@ private:
                             auto it = m_hazards.find(e.Id);
                             if (it == m_hazards.end()) {
                                 if (static_cast<int>(m_hazards.size()) < m_s.MaxHazards) {
+                                    ctx()->Entities.Watch(e.Id);
                                     TrackedHazard h;
                                     h.Id           = e.Id;
                                     h.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
-                                    h.X            = e.WorldX;
-                                    h.Y            = e.WorldY;
+                                    h.X            = ex;
+                                    h.Y            = ey;
                                     h.Z            = e.WorldZ;
+                                    h.HasPos       = havePos;
                                     h.Label        = ShortPathName(WideToAscii(e.Path));
                                     h.LastSeenScan = m_scanSeq;
                                     m_hazards.emplace(e.Id, std::move(h));
                                 }
                             } else {
-                                it->second.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
+                                if (e.Components.Render) it->second.RenderAddr = e.Components.Render;
+                                else if (e.RenderComponentAddress && !it->second.RenderAddr) it->second.RenderAddr = e.RenderComponentAddress;
                                 it->second.LastSeenScan = m_scanSeq;
                             }
                             RecordDiscovery("Hazard", WideToAscii(e.Path), e.Reaction);
@@ -592,20 +662,33 @@ private:
             return true;
         });
 
-        // Prune entities not seen in this scan
+        // Prune & unwatch despawned entities
         for (auto it = m_projectiles.begin(); it != m_projectiles.end(); ) {
-            if (it->second.LastSeenScan != m_scanSeq) it = m_projectiles.erase(it);
-            else ++it;
+            if (it->second.LastSeenScan != m_scanSeq) {
+                ctx()->Entities.Unwatch(it->first);
+                it = m_projectiles.erase(it);
+            } else {
+                ++it;
+            }
         }
         for (auto it = m_monsters.begin(); it != m_monsters.end(); ) {
-            if (it->second.LastSeenScan != m_scanSeq) it = m_monsters.erase(it);
-            else ++it;
+            if (it->second.LastSeenScan != m_scanSeq) {
+                ctx()->Entities.Unwatch(it->first);
+                it = m_monsters.erase(it);
+            } else {
+                ++it;
+            }
         }
         for (auto it = m_hazards.begin(); it != m_hazards.end(); ) {
-            if (it->second.LastSeenScan != m_scanSeq) it = m_hazards.erase(it);
-            else ++it;
+            if (it->second.LastSeenScan != m_scanSeq) {
+                ctx()->Entities.Unwatch(it->first);
+                it = m_hazards.erase(it);
+            } else {
+                ++it;
+            }
         }
 
+        m_lastScanEntityCount = totalSeen;
         const auto t1 = std::chrono::steady_clock::now();
         m_lastScanMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
     }
@@ -635,48 +718,52 @@ private:
     }
 
     void RenderProjectiles(ImDrawList* dl) {
-        int drawn = 0;
         for (auto& kv : m_projectiles) {
-            if (drawn >= m_s.MaxProjectiles) break;
+            if (m_drawnProj >= m_s.MaxProjectiles) break;
             TrackedProjectile& p = kv.second;
 
-            // Fresh per-frame world coordinates
+            if (p.RenderAddr == 0) {
+                if (auto wc = ctx()->Entities.GetWatchedComponents(p.Id)) {
+                    p.RenderAddr = wc->Render;
+                    if (wc->Positioned) p.PositionedAddr = wc->Positioned;
+                }
+            }
+
             if (p.RenderAddr != 0) {
                 const PluginSDK::Render r = ctx()->Components.ReadRender(p.RenderAddr);
                 if (r.Valid) {
-                    const float dx = r.WorldX - p.X;
-                    const float dy = r.WorldY - p.Y;
-                    const float distSq = dx * dx + dy * dy;
-                    if (distSq > 0.25f && distSq < 500000.0f) {
-                        const float invLen = 1.0f / std::sqrt(distSq);
-                        const float nx = dx * invLen;
-                        const float ny = dy * invLen;
-                        if (!p.HasVelocity) {
-                            p.VelX = nx;
-                            p.VelY = ny;
-                            p.HasVelocity = true;
-                        } else {
-                            // Exponential smoothing so trajectory line stays rock-steady
-                            p.VelX = p.VelX * 0.65f + nx * 0.35f;
-                            p.VelY = p.VelY * 0.65f + ny * 0.35f;
-                            const float vlen = std::hypot(p.VelX, p.VelY);
-                            if (vlen > 0.001f) {
-                                p.VelX /= vlen;
-                                p.VelY /= vlen;
+                    if (p.HasPos) {
+                        const float dx = r.WorldX - p.X;
+                        const float dy = r.WorldY - p.Y;
+                        const float distSq = dx * dx + dy * dy;
+                        if (distSq > 0.25f && distSq < 500000.0f) {
+                            const float invLen = 1.0f / std::sqrt(distSq);
+                            const float nx = dx * invLen;
+                            const float ny = dy * invLen;
+                            if (!p.HasVelocity) {
+                                p.VelX = nx;
+                                p.VelY = ny;
+                                p.HasVelocity = true;
+                            } else {
+                                p.VelX = p.VelX * 0.65f + nx * 0.35f;
+                                p.VelY = p.VelY * 0.65f + ny * 0.35f;
+                                const float vlen = std::hypot(p.VelX, p.VelY);
+                                if (vlen > 0.001f) { p.VelX /= vlen; p.VelY /= vlen; }
                             }
                         }
                     }
                     p.X = r.WorldX;
                     p.Y = r.WorldY;
                     p.Z = r.WorldZ;
+                    p.HasPos = true;
                 }
             }
 
+            if (!p.HasPos) continue;
             float sx = 0.0f, sy = 0.0f;
             if (!ctx()->Render.WorldToScreen(p.X, p.Y, p.Z, sx, sy)) continue;
-            ++drawn;
+            ++m_drawnProj;
 
-            // Trajectory line
             if (m_s.ProjShowTrajectory && p.HasVelocity) {
                 const float ex = p.X + p.VelX * m_s.ProjLineLengthWorld;
                 const float ey = p.Y + p.VelY * m_s.ProjLineLengthWorld;
@@ -688,13 +775,11 @@ private:
                     dl->AddLine(ImVec2(sx, sy), ImVec2(esx, esy),
                                 ApplyOpacity(m_s.ProjLineColor, m_s.GlobalOpacity),
                                 m_s.ProjLineThicknessPx);
-                    // Small arrowhead dot at tip
                     dl->AddCircleFilled(ImVec2(esx, esy), m_s.ProjLineThicknessPx + 1.5f,
                                         ApplyOpacity(m_s.ProjLineColor, m_s.GlobalOpacity));
                 }
             }
 
-            // Projectile marker dot
             const float rad = m_s.ProjMarkerRadiusPx;
             dl->AddCircleFilled(ImVec2(sx, sy), rad + 2.0f, DarkOutlineColor(0.85f * m_s.GlobalOpacity));
             dl->AddCircleFilled(ImVec2(sx, sy), rad, ApplyOpacity(m_s.ProjColor, m_s.GlobalOpacity));
@@ -710,17 +795,24 @@ private:
 
     void RenderMonsterSkills(ImDrawList* dl, float conv, float timeSec) {
         std::string topBossBannerText;
-        int drawn = 0;
 
         for (auto& kv : m_monsters) {
-            if (drawn >= m_s.MaxMonsters) break;
+            if (m_drawnMonsters >= m_s.MaxMonsters) break;
             TrackedMonster& m = kv.second;
+
+            // Refresh missing component addresses from watched cache
+            if (m.ActorAddr == 0 || m.RenderAddr == 0 || m.LifeAddr == 0) {
+                if (auto wc = ctx()->Entities.GetWatchedComponents(m.Id)) {
+                    if (wc->Render) m.RenderAddr = wc->Render;
+                    if (wc->Actor)  m.ActorAddr  = wc->Actor;
+                    if (wc->Life)   m.LifeAddr   = wc->Life;
+                }
+            }
 
             const bool isBoss = (m.Rarity >= 3);
             if (isBoss && !m_s.BossSkillsEnabled && !m_discoverEnabled) continue;
             if (!isBoss && !m_s.RareSkillsEnabled && !m_discoverEnabled) continue;
 
-            // Skip dead monsters immediately
             if (m.LifeAddr != 0) {
                 const PluginSDK::Life life = ctx()->Components.ReadLife(m.LifeAddr);
                 if (life.Valid && life.Health.Total > 0 && life.Health.Current <= 0) continue;
@@ -737,6 +829,8 @@ private:
                 }
             }
 
+            if (m.ActorAddr == 0) continue;
+
             const PluginSDK::Actor actor = ctx()->Components.ReadActor(m.ActorAddr);
             const PluginSDK::ActorAction action = ctx()->Components.ReadActorAction(m.ActorAddr);
 
@@ -752,14 +846,13 @@ private:
             if ((isBoss && !m_s.BossSkillsEnabled) || (!isBoss && !m_s.RareSkillsEnabled)) continue;
             if (!usingAbility && !attackAnim) continue;
 
-            ++drawn;
+            ++m_drawnMonsters;
             const ImVec4& col = isBoss ? m_s.BossSkillColor : m_s.RareSkillColor;
             const float targetRadius = isBoss ? m_s.BossTargetRadiusWorld : m_s.RareTargetRadiusWorld;
 
             float bsx = 0.0f, bsy = 0.0f;
             const bool bossOnScreen = ctx()->Render.WorldToScreen(m.X, m.Y, m.Z, bsx, bsy);
 
-            // Compute skill destination world coordinates when available
             const bool hasDest = action.Valid && (action.DestX != 0 || action.DestY != 0);
             if (hasDest && (m_s.ShowAimLine || m_s.ShowTargetCircle)) {
                 const float tx = static_cast<float>(action.DestX) * conv;
@@ -795,7 +888,6 @@ private:
                 }
             }
 
-            // Overhead cast label
             const std::string skillName = actor.Valid && !actor.AnimationName.empty()
                                               ? CleanAnimationLabel(actor.AnimationName)
                                               : std::string("CASTING");
@@ -822,7 +914,6 @@ private:
             }
         }
 
-        // Top-center Boss Cast Alert HUD banner
         if (!topBossBannerText.empty()) {
             const PluginSDK::ScreenSize ss = ctx()->Game.GetScreenSize();
             if (ss.Width > 100.0f && ss.Height > 100.0f) {
@@ -845,43 +936,52 @@ private:
     }
 
     void RenderHazards(ImDrawList* dl, float timeSec) {
-        int drawn = 0;
         const float pulse = 1.0f + 0.08f * std::sin(timeSec * 10.0f);
 
         for (auto& kv : m_hazards) {
-            if (drawn >= m_s.MaxHazards) break;
+            if (m_drawnHazards >= m_s.MaxHazards) break;
             TrackedHazard& h = kv.second;
+
+            if (h.RenderAddr == 0) {
+                if (auto wc = ctx()->Entities.GetWatchedComponents(h.Id)) {
+                    h.RenderAddr = wc->Render;
+                }
+            }
 
             if (h.RenderAddr != 0) {
                 const PluginSDK::Render r = ctx()->Components.ReadRender(h.RenderAddr);
                 if (r.Valid) {
-                    const float dx = r.WorldX - h.X;
-                    const float dy = r.WorldY - h.Y;
-                    const float distSq = dx * dx + dy * dy;
-                    if (distSq > 0.25f && distSq < 500000.0f) {
-                        const float invLen = 1.0f / std::sqrt(distSq);
-                        const float nx = dx * invLen;
-                        const float ny = dy * invLen;
-                        if (!h.HasVelocity) {
-                            h.VelX = nx;
-                            h.VelY = ny;
-                            h.HasVelocity = true;
-                        } else {
-                            h.VelX = h.VelX * 0.7f + nx * 0.3f;
-                            h.VelY = h.VelY * 0.7f + ny * 0.3f;
-                            const float vlen = std::hypot(h.VelX, h.VelY);
-                            if (vlen > 0.001f) { h.VelX /= vlen; h.VelY /= vlen; }
+                    if (h.HasPos) {
+                        const float dx = r.WorldX - h.X;
+                        const float dy = r.WorldY - h.Y;
+                        const float distSq = dx * dx + dy * dy;
+                        if (distSq > 0.25f && distSq < 500000.0f) {
+                            const float invLen = 1.0f / std::sqrt(distSq);
+                            const float nx = dx * invLen;
+                            const float ny = dy * invLen;
+                            if (!h.HasVelocity) {
+                                h.VelX = nx;
+                                h.VelY = ny;
+                                h.HasVelocity = true;
+                            } else {
+                                h.VelX = h.VelX * 0.7f + nx * 0.3f;
+                                h.VelY = h.VelY * 0.7f + ny * 0.3f;
+                                const float vlen = std::hypot(h.VelX, h.VelY);
+                                if (vlen > 0.001f) { h.VelX /= vlen; h.VelY /= vlen; }
+                            }
                         }
                     }
                     h.X = r.WorldX;
                     h.Y = r.WorldY;
                     h.Z = r.WorldZ;
+                    h.HasPos = true;
                 }
             }
 
+            if (!h.HasPos) continue;
             float sx = 0.0f, sy = 0.0f;
             if (!ctx()->Render.WorldToScreen(h.X, h.Y, h.Z, sx, sy)) continue;
-            ++drawn;
+            ++m_drawnHazards;
 
             DrawWorldCircle(dl, h.X, h.Y, h.Z, m_s.HazardRadiusWorld * pulse,
                             m_s.HazardColor, m_s.HazardThicknessPx, true);
@@ -918,8 +1018,14 @@ private:
     uint64_t m_scanSeq = 0;
     std::chrono::steady_clock::time_point m_lastScanTime{};
     float m_lastScanMs = 0.0f;
+    int   m_lastScanEntityCount = 0;
+    int   m_drawnProj = 0;
+    int   m_drawnMonsters = 0;
+    int   m_drawnHazards = 0;
 
+    bool m_testRingOnPlayer = false;
     bool m_discoverEnabled = false;
+    bool m_discoverAll = false;
     std::unordered_map<std::string, DiscoveryEntry> m_discovery;
     char m_kwBuf[512] = {};
     bool m_kwBufInit = false;
@@ -940,6 +1046,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "DangerAlert",
     "Danger Alert",
-    "1.0.0",
+    "1.0.1",
     "kokochan7",
     "Tracks hostile projectiles with trajectories, boss and rare skill casts/targets, and volatile/bomb hazards.")
