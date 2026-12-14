@@ -4,7 +4,7 @@ Real-time combat danger overlay built on the official **POEFixer Plugin SDK v6**
 
 ## Features
 - **Hostile Projectiles:** Marks incoming enemy and boss projectiles (`Metadata/Projectiles/...`) and projects live velocity-based trajectory lines ahead of them.
-- **Boss & Rare Skill Telegraphs:** Reads PoE 2 1.0 `Actor` animations and `ActorAction` (`0x800` ability flag + target cell) to draw aim lines, 3D ground target rings, overhead skill labels, and an optional top-center Boss Cast Alert banner.
+- **Boss & Rare Skill Telegraphs + Per-Boss Attack Profiles:** Renders 3D ground **Cones**, **Beam/Charge Lines**, **Target Circles**, and **Boss Novas** via editable per-boss profiles (`config/boss_profiles.json`), with cast-start aim locking for bosses that omit `DestX/DestY` (e.g. `TavakaiDreamBoss -> BossAttack2`) plus an overhead cast label and top-center Boss Cast Alert banner.
 - **Volatiles, Bombs & Timed Hazards:** Highlights non-GroundEffect hazards (volatiles, on-death explosions, orbs, beams, traps, Delirium bombs) with customizable comma-separated keywords.
 - **Live Diagnostics & Discovery:** Inspect nearby projectile, boss animation, and hazard metadata paths live in-game inside the **Danger Alert** settings tab.
 

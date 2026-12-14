@@ -40,6 +40,11 @@ struct DangerAlertSettings {
     bool   ShowAimLine            = true;   // line from monster to target
     bool   ShowOverheadCastLabel  = true;   // animation/cast text above monster
     bool   ShowTopBossBanner      = true;   // HUD banner when a Unique boss casts
+    bool   UseBossProfiles        = true;   // match per-boss Cone/Line/Circle/Nova profiles
+    bool   FallbackConeWhenNoDest = true;   // draw directional cone toward cast direction when Dest is unset
+    bool   FillTelegraphs         = true;   // translucent fill inside cones/lines/circles
+    float  FallbackConeLength     = 420.0f;
+    float  FallbackConeAngleDeg   = 65.0f;
     float  BossTargetRadiusWorld  = 135.0f;
     float  RareTargetRadiusWorld  = 90.0f;
     float  SkillLineThicknessPx   = 3.5f;
@@ -208,9 +213,14 @@ inline void DangerAlertSettings::Save(const std::filesystem::path& directory) co
     out << "  \"RareSkillsEnabled\": "     << (RareSkillsEnabled     ? "true" : "false") << ",\n";
     out << "  \"ShowTargetCircle\": "      << (ShowTargetCircle      ? "true" : "false") << ",\n";
     out << "  \"ShowAimLine\": "           << (ShowAimLine           ? "true" : "false") << ",\n";
-    out << "  \"ShowOverheadCastLabel\": " << (ShowOverheadCastLabel ? "true" : "false") << ",\n";
-    out << "  \"ShowTopBossBanner\": "     << (ShowTopBossBanner     ? "true" : "false") << ",\n";
-    out << "  \"BossTargetRadiusWorld\": " << BossTargetRadiusWorld << ",\n";
+    out << "  \"ShowOverheadCastLabel\": "  << (ShowOverheadCastLabel  ? "true" : "false") << ",\n";
+    out << "  \"ShowTopBossBanner\": "      << (ShowTopBossBanner      ? "true" : "false") << ",\n";
+    out << "  \"UseBossProfiles\": "        << (UseBossProfiles        ? "true" : "false") << ",\n";
+    out << "  \"FallbackConeWhenNoDest\": " << (FallbackConeWhenNoDest ? "true" : "false") << ",\n";
+    out << "  \"FillTelegraphs\": "         << (FillTelegraphs         ? "true" : "false") << ",\n";
+    out << "  \"FallbackConeLength\": "     << FallbackConeLength     << ",\n";
+    out << "  \"FallbackConeAngleDeg\": "   << FallbackConeAngleDeg   << ",\n";
+    out << "  \"BossTargetRadiusWorld\": "  << BossTargetRadiusWorld  << ",\n";
     out << "  \"RareTargetRadiusWorld\": " << RareTargetRadiusWorld << ",\n";
     out << "  \"SkillLineThicknessPx\": "  << SkillLineThicknessPx  << ",\n";
     DangerAlertJson::WriteColor(out, "BossSkillColor", BossSkillColor);
@@ -264,9 +274,14 @@ inline void DangerAlertSettings::Load(const std::filesystem::path& directory) {
     RareSkillsEnabled     = ReadBool(text, "RareSkillsEnabled",     RareSkillsEnabled);
     ShowTargetCircle      = ReadBool(text, "ShowTargetCircle",      ShowTargetCircle);
     ShowAimLine           = ReadBool(text, "ShowAimLine",           ShowAimLine);
-    ShowOverheadCastLabel = ReadBool(text, "ShowOverheadCastLabel", ShowOverheadCastLabel);
-    ShowTopBossBanner     = ReadBool(text, "ShowTopBossBanner",     ShowTopBossBanner);
-    BossTargetRadiusWorld = ReadFloat(text, "BossTargetRadiusWorld", BossTargetRadiusWorld, 30.0f, 400.0f);
+    ShowOverheadCastLabel  = ReadBool(text,  "ShowOverheadCastLabel",  ShowOverheadCastLabel);
+    ShowTopBossBanner      = ReadBool(text,  "ShowTopBossBanner",      ShowTopBossBanner);
+    UseBossProfiles        = ReadBool(text,  "UseBossProfiles",        UseBossProfiles);
+    FallbackConeWhenNoDest = ReadBool(text,  "FallbackConeWhenNoDest", FallbackConeWhenNoDest);
+    FillTelegraphs         = ReadBool(text,  "FillTelegraphs",         FillTelegraphs);
+    FallbackConeLength     = ReadFloat(text, "FallbackConeLength",     FallbackConeLength,   80.0f, 1200.0f);
+    FallbackConeAngleDeg   = ReadFloat(text, "FallbackConeAngleDeg",   FallbackConeAngleDeg, 15.0f, 180.0f);
+    BossTargetRadiusWorld  = ReadFloat(text, "BossTargetRadiusWorld",  BossTargetRadiusWorld, 30.0f, 400.0f);
     RareTargetRadiusWorld = ReadFloat(text, "RareTargetRadiusWorld", RareTargetRadiusWorld, 30.0f, 300.0f);
     SkillLineThicknessPx  = ReadFloat(text, "SkillLineThicknessPx",  SkillLineThicknessPx,  1.0f, 10.0f);
     BossSkillColor        = ReadColor(text, "BossSkillColor",        BossSkillColor);

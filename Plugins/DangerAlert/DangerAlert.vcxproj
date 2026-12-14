@@ -89,6 +89,7 @@
     <ClCompile Include="..\..\POEFixer\imgui\imgui_widgets.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\BossProfiles.h" />
     <ClInclude Include="src\DangerAlertSettings.h" />
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginAbi.h" />
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginSDK.h" />

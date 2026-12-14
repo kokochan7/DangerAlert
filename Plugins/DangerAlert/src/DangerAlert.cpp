@@ -1,21 +1,25 @@
 // File: Plugins/DangerAlert/src/DangerAlert.cpp
 //
-// DangerAlert v1.0.1 — POEFixer Plugin SDK v6
+// DangerAlert v1.1.0 — POEFixer Plugin SDK v6
 //
 // Real-time danger overlay for Path of Exile 2 (1.0+):
 //   1. Hostile Projectiles: tracks incoming enemy/boss projectiles with markers
 //      and live velocity-projected trajectory lines.
-//   2. Boss & Rare Skill Telegraphs: reads PoE2 1.0 Actor animations and
-//      ActorAction (bit 0x800) target cells to draw aim lines, 3D ground target
-//      rings, overhead skill labels, and an optional top-center boss cast alert.
+//   2. Boss & Rare Skill Telegraphs + Per-Boss Attack Profiles:
+//      - Reads PoE2 1.0 Actor animations and ActorAction (bit 0x800) target cells
+//      - Renders 3D ground Cones, Beam/Charge Lines, Target Circles, and Boss Novas
+//      - Locks cast direction at cast start (using DestX/DestY when available, or
+//        locking boss -> player direction when a cone/melee cast omits Dest)
+//      - Editable per-boss profile table persisted in config/boss_profiles.json
 //   3. Volatiles, Bombs & Timed Hazards: highlights non-GroundEffect hostile
 //      hazards (volatiles, on-death explosions, orbs, beams, traps, etc.).
 //   4. Live Diagnostics & Discovery: inspect nearby projectile, boss, and hazard
-//      paths/animations/flags in real time to tune custom keyword filters.
+//      paths/animations/flags/dest live + 1-click "+ Cone" profile creation.
 
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include <imgui.h>
 
+#include "BossProfiles.h"
 #include "DangerAlertSettings.h"
 
 #include <algorithm>
@@ -32,6 +36,7 @@
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
 
 std::string WideToLowerAscii(const std::wstring& ws) {
     std::string out;
@@ -153,15 +158,15 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
         m_s.Load(DirectoryPath());
+        m_profiles = BossProfileStore::Load(DirectoryPath());
         RebuildKeywordCache();
         ClearTracking();
 
-        // CRITICAL: POEFixer classifies projectiles and spell/effect entities as
-        // EntityState::Useless and omits them from Entities.Enumerate() unless
-        // SetIncludeSleepingEntities(true) is requested.
+        // POEFixer classifies projectiles and spell/effect entities as
+        // EntityState::Useless and omits them unless SetIncludeSleepingEntities(true).
         ctx()->Overlay.SetIncludeSleepingEntities(true);
 
-        ctx()->Log.Info("DangerAlert 1.0.1 enabled");
+        ctx()->Log.Info("DangerAlert 1.1.0 enabled");
     }
 
     void OnDisable() override {
@@ -169,11 +174,12 @@ public:
         SaveSettings();
         ClearTracking();
         m_discovery.clear();
-        ctx()->Log.Info("DangerAlert 1.0.1 disabled");
+        ctx()->Log.Info("DangerAlert 1.1.0 disabled");
     }
 
     void SaveSettings() override {
         m_s.Save(DirectoryPath());
+        BossProfileStore::Save(DirectoryPath(), m_profiles);
     }
 
     void DrawSettings() override {
@@ -187,41 +193,164 @@ public:
             return;
         }
 
-        bool dirty = false;
-
-        if (ImGui::CollapsingHeader("Hostile Projectiles", ImGuiTreeNodeFlags_DefaultOpen)) {
-            dirty |= ImGui::Checkbox("Enable projectile markers##da_proj_on", &m_s.ProjectilesEnabled);
-            dirty |= ImGui::Checkbox("Skip friendly/player projectiles##da_proj_hostile", &m_s.ProjOnlyHostile);
-            dirty |= ImGui::Checkbox("Show projected flight path##da_proj_traj", &m_s.ProjShowTrajectory);
-            dirty |= ImGui::Checkbox("Show projectile names##da_proj_lbl", &m_s.ProjShowLabels);
-            dirty |= ImGui::SliderFloat("Marker size (px)##da_proj_rad", &m_s.ProjMarkerRadiusPx, 3.0f, 20.0f, "%.1f px");
-            dirty |= ImGui::SliderFloat("Trajectory length (world)##da_proj_len", &m_s.ProjLineLengthWorld, 80.0f, 900.0f, "%.0f");
-            dirty |= ImGui::SliderFloat("Trajectory width (px)##da_proj_w", &m_s.ProjLineThicknessPx, 1.0f, 6.0f, "%.1f px");
-            dirty |= ImGui::ColorEdit4("Projectile colour##da_proj_col", &m_s.ProjColor.x);
-            dirty |= ImGui::ColorEdit4("Trajectory colour##da_proj_lcol", &m_s.ProjLineColor.x);
-        }
+        bool dirtySettings = false;
+        bool dirtyProfiles = false;
 
         if (ImGui::CollapsingHeader("Boss & Rare Skill Telegraphs", ImGuiTreeNodeFlags_DefaultOpen)) {
-            dirty |= ImGui::Checkbox("Track Unique Boss skills##da_boss_on", &m_s.BossSkillsEnabled);
-            dirty |= ImGui::Checkbox("Track Rare Elite skills##da_rare_on", &m_s.RareSkillsEnabled);
-            dirty |= ImGui::Checkbox("Draw 3D target circle at skill destination##da_skill_circ", &m_s.ShowTargetCircle);
-            dirty |= ImGui::Checkbox("Draw aim line from boss to target##da_skill_line", &m_s.ShowAimLine);
-            dirty |= ImGui::Checkbox("Show skill/animation name above boss##da_skill_lbl", &m_s.ShowOverheadCastLabel);
-            dirty |= ImGui::Checkbox("Show top-center Boss Cast Alert banner##da_boss_ban", &m_s.ShowTopBossBanner);
-            dirty |= ImGui::SliderFloat("Boss target ring radius##da_boss_rad", &m_s.BossTargetRadiusWorld, 40.0f, 320.0f, "%.0f");
-            dirty |= ImGui::SliderFloat("Rare target ring radius##da_rare_rad", &m_s.RareTargetRadiusWorld, 40.0f, 240.0f, "%.0f");
-            dirty |= ImGui::SliderFloat("Telegraph line width (px)##da_skill_w", &m_s.SkillLineThicknessPx, 1.0f, 8.0f, "%.1f px");
-            dirty |= ImGui::ColorEdit4("Boss skill colour##da_boss_col", &m_s.BossSkillColor.x);
-            dirty |= ImGui::ColorEdit4("Rare skill colour##da_rare_col", &m_s.RareSkillColor.x);
+            dirtySettings |= ImGui::Checkbox("Track Unique Boss skills##da_boss_on", &m_s.BossSkillsEnabled);
+            dirtySettings |= ImGui::Checkbox("Track Rare Elite skills##da_rare_on", &m_s.RareSkillsEnabled);
+            dirtySettings |= ImGui::Checkbox("Use per-boss Cone / Line / Circle / Nova profiles##da_prof_on", &m_s.UseBossProfiles);
+            dirtySettings |= ImGui::Checkbox("Fallback directional cone when boss omits target coords##da_fb_cone", &m_s.FallbackConeWhenNoDest);
+            dirtySettings |= ImGui::Checkbox("Fill telegraph shapes (translucent)##da_fill_tel", &m_s.FillTelegraphs);
+            dirtySettings |= ImGui::Checkbox("Draw 3D target circle at skill destination##da_skill_circ", &m_s.ShowTargetCircle);
+            dirtySettings |= ImGui::Checkbox("Draw aim line from boss to target##da_skill_line", &m_s.ShowAimLine);
+            dirtySettings |= ImGui::Checkbox("Show skill/animation name above boss##da_skill_lbl", &m_s.ShowOverheadCastLabel);
+            dirtySettings |= ImGui::Checkbox("Show top-center Boss Cast Alert banner##da_boss_ban", &m_s.ShowTopBossBanner);
+            dirtySettings |= ImGui::SliderFloat("Fallback cone length##da_fb_len", &m_s.FallbackConeLength, 120.0f, 900.0f, "%.0f");
+            dirtySettings |= ImGui::SliderFloat("Fallback cone angle##da_fb_ang", &m_s.FallbackConeAngleDeg, 20.0f, 150.0f, "%.0f deg");
+            dirtySettings |= ImGui::SliderFloat("Default boss target radius##da_boss_rad", &m_s.BossTargetRadiusWorld, 40.0f, 320.0f, "%.0f");
+            dirtySettings |= ImGui::SliderFloat("Default rare target radius##da_rare_rad", &m_s.RareTargetRadiusWorld, 40.0f, 240.0f, "%.0f");
+            dirtySettings |= ImGui::SliderFloat("Telegraph line width (px)##da_skill_w", &m_s.SkillLineThicknessPx, 1.0f, 8.0f, "%.1f px");
+            dirtySettings |= ImGui::ColorEdit4("Default boss skill colour##da_boss_col", &m_s.BossSkillColor.x);
+            dirtySettings |= ImGui::ColorEdit4("Default rare skill colour##da_rare_col", &m_s.RareSkillColor.x);
         }
 
-        if (ImGui::CollapsingHeader("Volatiles, Bombs & Timed Hazards", ImGuiTreeNodeFlags_DefaultOpen)) {
-            dirty |= ImGui::Checkbox("Enable volatile & hazard alerts##da_haz_on", &m_s.HazardsEnabled);
-            dirty |= ImGui::Checkbox("Show hazard names##da_haz_lbl", &m_s.HazardShowLabels);
-            dirty |= ImGui::Checkbox("Show movement line on chasing orbs##da_haz_traj", &m_s.HazardShowTrajectory);
-            dirty |= ImGui::SliderFloat("Hazard ring radius##da_haz_rad", &m_s.HazardRadiusWorld, 35.0f, 250.0f, "%.0f");
-            dirty |= ImGui::SliderFloat("Hazard outline width (px)##da_haz_w", &m_s.HazardThicknessPx, 1.0f, 6.0f, "%.1f px");
-            dirty |= ImGui::ColorEdit4("Hazard colour##da_haz_col", &m_s.HazardColor.x);
+        if (ImGui::CollapsingHeader("Per-Boss Attack Profiles (Cone / Line / Circle / Nova)")) {
+            ImGui::TextWrapped("Rules are checked top-to-bottom (first match wins). Use '*' to match any boss or animation. "
+                               "For Cone: Size=Length, Param=Angle(deg). For Line: Size=Length, Param=Width. "
+                               "For Circle/Nova: Size=Radius.");
+            if (ImGui::Button("+ Add profile##da_prof_add")) {
+                BossAttackProfile np;
+                np.Name = "Custom Boss Attack";
+                np.BossMatch = "*";
+                np.AnimMatch = "BossAttack";
+                np.Shape = TelegraphShape::Cone;
+                np.Size = 460.0f;
+                np.Param = 65.0f;
+                np.Color = ImVec4(1.0f, 0.25f, 0.08f, 0.92f);
+                m_profiles.insert(m_profiles.begin(), std::move(np));
+                dirtyProfiles = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Restore default profiles##da_prof_rst")) {
+                m_profiles = BossProfileStore::BuildDefaults();
+                dirtyProfiles = true;
+            }
+
+            if (ImGui::BeginTable("##da_prof_tbl", 8,
+                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                                  ImVec2(0.0f, 260.0f))) {
+                ImGui::TableSetupColumn("On",    ImGuiTableColumnFlags_WidthFixed, 28.0f);
+                ImGui::TableSetupColumn("Col",   ImGuiTableColumnFlags_WidthFixed, 32.0f);
+                ImGui::TableSetupColumn("Shape", ImGuiTableColumnFlags_WidthFixed, 72.0f);
+                ImGui::TableSetupColumn("Boss match", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+                ImGui::TableSetupColumn("Anim match", ImGuiTableColumnFlags_WidthFixed, 115.0f);
+                ImGui::TableSetupColumn("Size",  ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                ImGui::TableSetupColumn("Ang/W", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+                ImGui::TableHeadersRow();
+
+                int moveUpIdx = -1;
+                int moveDownIdx = -1;
+                int deleteIdx = -1;
+                const char* const shapeItems[] = { "Cone", "Line", "Circle", "Nova" };
+
+                for (int i = 0; i < static_cast<int>(m_profiles.size()); ++i) {
+                    BossAttackProfile& r = m_profiles[static_cast<size_t>(i)];
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+
+                    ImGui::TableNextColumn();
+                    dirtyProfiles |= ImGui::Checkbox("##on", &r.Enabled);
+
+                    ImGui::TableNextColumn();
+                    dirtyProfiles |= ImGui::ColorEdit4("##col", &r.Color.x,
+                                                       ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf);
+
+                    ImGui::TableNextColumn();
+                    int sh = static_cast<int>(r.Shape);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::Combo("##sh", &sh, shapeItems, 4)) {
+                        r.Shape = static_cast<TelegraphShape>(sh);
+                        dirtyProfiles = true;
+                    }
+
+                    ImGui::TableNextColumn();
+                    char bBuf[96] = {};
+                    std::strncpy(bBuf, r.BossMatch.c_str(), sizeof(bBuf) - 1);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::InputText("##bm", bBuf, sizeof(bBuf))) {
+                        r.BossMatch = bBuf;
+                        dirtyProfiles = true;
+                    }
+
+                    ImGui::TableNextColumn();
+                    char aBuf[96] = {};
+                    std::strncpy(aBuf, r.AnimMatch.c_str(), sizeof(aBuf) - 1);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::InputText("##am", aBuf, sizeof(aBuf))) {
+                        r.AnimMatch = aBuf;
+                        dirtyProfiles = true;
+                    }
+
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1.0f);
+                    dirtyProfiles |= ImGui::DragFloat("##sz", &r.Size, 5.0f, 40.0f, 1200.0f, "%.0f");
+
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (r.Shape == TelegraphShape::Cone) {
+                        dirtyProfiles |= ImGui::DragFloat("##pm", &r.Param, 1.0f, 15.0f, 180.0f, "%.0f deg");
+                    } else if (r.Shape == TelegraphShape::Line) {
+                        dirtyProfiles |= ImGui::DragFloat("##pm", &r.Param, 2.0f, 30.0f, 400.0f, "%.0f w");
+                    } else {
+                        ImGui::TextDisabled("-");
+                    }
+
+                    ImGui::TableNextColumn();
+                    if (ImGui::SmallButton("^") && i > 0) moveUpIdx = i;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("v") && i + 1 < static_cast<int>(m_profiles.size())) moveDownIdx = i;
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("X")) deleteIdx = i;
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+
+                if (moveUpIdx > 0) {
+                    std::swap(m_profiles[static_cast<size_t>(moveUpIdx)], m_profiles[static_cast<size_t>(moveUpIdx - 1)]);
+                    dirtyProfiles = true;
+                } else if (moveDownIdx >= 0 && moveDownIdx + 1 < static_cast<int>(m_profiles.size())) {
+                    std::swap(m_profiles[static_cast<size_t>(moveDownIdx)], m_profiles[static_cast<size_t>(moveDownIdx + 1)]);
+                    dirtyProfiles = true;
+                } else if (deleteIdx >= 0) {
+                    m_profiles.erase(m_profiles.begin() + deleteIdx);
+                    dirtyProfiles = true;
+                }
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Hostile Projectiles")) {
+            dirtySettings |= ImGui::Checkbox("Enable projectile markers##da_proj_on", &m_s.ProjectilesEnabled);
+            dirtySettings |= ImGui::Checkbox("Skip friendly/player projectiles##da_proj_hostile", &m_s.ProjOnlyHostile);
+            dirtySettings |= ImGui::Checkbox("Show projected flight path##da_proj_traj", &m_s.ProjShowTrajectory);
+            dirtySettings |= ImGui::Checkbox("Show projectile names##da_proj_lbl", &m_s.ProjShowLabels);
+            dirtySettings |= ImGui::SliderFloat("Marker size (px)##da_proj_rad", &m_s.ProjMarkerRadiusPx, 3.0f, 20.0f, "%.1f px");
+            dirtySettings |= ImGui::SliderFloat("Trajectory length (world)##da_proj_len", &m_s.ProjLineLengthWorld, 80.0f, 900.0f, "%.0f");
+            dirtySettings |= ImGui::SliderFloat("Trajectory width (px)##da_proj_w", &m_s.ProjLineThicknessPx, 1.0f, 6.0f, "%.1f px");
+            dirtySettings |= ImGui::ColorEdit4("Projectile colour##da_proj_col", &m_s.ProjColor.x);
+            dirtySettings |= ImGui::ColorEdit4("Trajectory colour##da_proj_lcol", &m_s.ProjLineColor.x);
+        }
+
+        if (ImGui::CollapsingHeader("Volatiles, Bombs & Timed Hazards")) {
+            dirtySettings |= ImGui::Checkbox("Enable volatile & hazard alerts##da_haz_on", &m_s.HazardsEnabled);
+            dirtySettings |= ImGui::Checkbox("Show hazard names##da_haz_lbl", &m_s.HazardShowLabels);
+            dirtySettings |= ImGui::Checkbox("Show movement line on chasing orbs##da_haz_traj", &m_s.HazardShowTrajectory);
+            dirtySettings |= ImGui::SliderFloat("Hazard ring radius##da_haz_rad", &m_s.HazardRadiusWorld, 35.0f, 250.0f, "%.0f");
+            dirtySettings |= ImGui::SliderFloat("Hazard outline width (px)##da_haz_w", &m_s.HazardThicknessPx, 1.0f, 6.0f, "%.1f px");
+            dirtySettings |= ImGui::ColorEdit4("Hazard colour##da_haz_col", &m_s.HazardColor.x);
 
             if (!m_kwBufInit) {
                 std::strncpy(m_kwBuf, m_s.CustomHazardKeywords.c_str(), sizeof(m_kwBuf) - 1);
@@ -231,72 +360,73 @@ public:
             if (ImGui::InputText("Hazard keywords (comma-separated)##da_haz_kw", m_kwBuf, sizeof(m_kwBuf))) {
                 m_s.CustomHazardKeywords = m_kwBuf;
                 RebuildKeywordCache();
-                dirty = true;
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Case-insensitive path substrings for non-GroundEffect hazards.\n"
-                                  "Example: volatile,ondeath,explosion,bomb,meteor,laser,beam,orb");
+                dirtySettings = true;
             }
         }
 
         if (ImGui::CollapsingHeader("Visibility & Performance")) {
-            dirty |= ImGui::Checkbox("Only while game window is active##da_fg", &m_s.OnlyWhenForeground);
-            dirty |= ImGui::Checkbox("Hide in towns and hideouts##da_town", &m_s.HideInTownHideout);
-            dirty |= ImGui::Checkbox("Hide while POEFixer menu is open##da_menu", &m_s.HideWhenMenuVisible);
+            dirtySettings |= ImGui::Checkbox("Only while game window is active##da_fg", &m_s.OnlyWhenForeground);
+            dirtySettings |= ImGui::Checkbox("Hide in towns and hideouts##da_town", &m_s.HideInTownHideout);
+            dirtySettings |= ImGui::Checkbox("Hide while POEFixer menu is open##da_menu", &m_s.HideWhenMenuVisible);
             int opacityPct = static_cast<int>(std::lround(m_s.GlobalOpacity * 100.0f));
             if (ImGui::SliderInt("Global opacity##da_op", &opacityPct, 15, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
                 m_s.GlobalOpacity = static_cast<float>(opacityPct) / 100.0f;
-                dirty = true;
+                dirtySettings = true;
             }
-            dirty |= ImGui::SliderInt("Entity scan interval##da_scan", &m_s.ScanIntervalMs, 16, 250, "%d ms");
-            dirty |= ImGui::SliderFloat("Max tracking distance##da_range", &m_s.MaxRangeWorld, 800.0f, 4500.0f, "%.0f");
-            dirty |= ImGui::SliderInt("Max projectiles drawn##da_maxp", &m_s.MaxProjectiles, 10, 200);
-            dirty |= ImGui::SliderInt("Max hazards drawn##da_maxh", &m_s.MaxHazards, 5, 100);
-            dirty |= ImGui::SliderInt("Circle smoothness##da_seg", &m_s.CircleSegments, 12, 40, "%d pts");
+            dirtySettings |= ImGui::SliderInt("Entity scan interval##da_scan", &m_s.ScanIntervalMs, 16, 250, "%d ms");
+            dirtySettings |= ImGui::SliderFloat("Max tracking distance##da_range", &m_s.MaxRangeWorld, 800.0f, 4500.0f, "%.0f");
+            dirtySettings |= ImGui::SliderInt("Max projectiles drawn##da_maxp", &m_s.MaxProjectiles, 10, 200);
+            dirtySettings |= ImGui::SliderInt("Max hazards drawn##da_maxh", &m_s.MaxHazards, 5, 100);
+            dirtySettings |= ImGui::SliderInt("Circle smoothness##da_seg", &m_s.CircleSegments, 12, 40, "%d pts");
 
-            if (ImGui::Button("Reset defaults##da_reset")) {
+            if (ImGui::Button("Reset settings defaults##da_reset")) {
                 m_s.ResetDefaults();
                 std::strncpy(m_kwBuf, m_s.CustomHazardKeywords.c_str(), sizeof(m_kwBuf) - 1);
                 m_kwBuf[sizeof(m_kwBuf) - 1] = '\0';
                 RebuildKeywordCache();
-                dirty = true;
+                dirtySettings = true;
             }
         }
 
         if (ImGui::CollapsingHeader("Diagnostics & Live Discovery", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("State: InGame=%d  Foreground=%d  Town=%d  ScanEntities=%d  LastScan=%.2f ms",
+            ImGui::Text("State: InGame=%d  FG=%d  Town=%d  ScanEntities=%d  LastScan=%.2f ms",
                         ctx()->Game.IsInGame() ? 1 : 0,
                         ctx()->Game.IsForeground() ? 1 : 0,
                         ctx()->Game.IsTownOrHideout() ? 1 : 0,
                         m_lastScanEntityCount,
                         m_lastScanMs);
-            ImGui::Text("Tracked: %zu projectiles, %zu bosses/rares, %zu hazards | Drawn last frame: %dP / %dM / %dH",
+            ImGui::Text("Tracked: %zu proj, %zu bosses/rares, %zu hazards | Drawn: %dP / %dM / %dH",
                         m_projectiles.size(), m_monsters.size(), m_hazards.size(),
                         m_drawnProj, m_drawnMonsters, m_drawnHazards);
 
-            ImGui::Checkbox("Test ring on player (verify overlay draws)##da_test_ring", &m_testRingOnPlayer);
-            ImGui::Checkbox("Discover nearby projectiles / bosses / hazards##da_disc", &m_discoverEnabled);
+            ImGui::Checkbox("Test ring on player##da_test_ring", &m_testRingOnPlayer);
             ImGui::SameLine();
-            ImGui::Checkbox("Log ALL nearby paths##da_disc_all", &m_discoverAll);
+            ImGui::Checkbox("Discover nearby##da_disc", &m_discoverEnabled);
             ImGui::SameLine();
-            if (ImGui::Button("Clear list##da_disc_clr")) {
+            ImGui::Checkbox("Log ALL paths##da_disc_all", &m_discoverAll);
+            ImGui::SameLine();
+            if (ImGui::Button("Clear##da_disc_clr")) {
                 m_discovery.clear();
             }
 
             if (m_discoverEnabled) {
                 if (m_discovery.empty()) {
                     ImGui::TextDisabled("Nothing seen yet. Enter a combat zone to populate.");
-                } else if (ImGui::BeginTable("##da_disc_tbl", 4,
+                } else if (ImGui::BeginTable("##da_disc_tbl", 5,
                                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
                                              ImVec2(0.0f, 220.0f))) {
-                    ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 76.0f);
-                    ImGui::TableSetupColumn("React", ImGuiTableColumnFlags_WidthFixed, 48.0f);
-                    ImGui::TableSetupColumn("Anim / Flags", ImGuiTableColumnFlags_WidthFixed, 175.0f);
-                    ImGui::TableSetupColumn("Metadata Path", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Kind",       ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                    ImGui::TableSetupColumn("React",      ImGuiTableColumnFlags_WidthFixed, 42.0f);
+                    ImGui::TableSetupColumn("Anim/Flags/Dest", ImGuiTableColumnFlags_WidthFixed, 210.0f);
+                    ImGui::TableSetupColumn("Metadata Path",   ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Add",        ImGuiTableColumnFlags_WidthFixed, 62.0f);
                     ImGui::TableHeadersRow();
+
+                    int rowId = 0;
                     for (const auto& kv : m_discovery) {
                         const DiscoveryEntry& d = kv.second;
+                        ImGui::PushID(rowId++);
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
                         ImGui::TextUnformatted(d.Kind.c_str());
@@ -304,21 +434,36 @@ public:
                         ImGui::Text("%d", d.Reaction);
                         ImGui::TableNextColumn();
                         if (!d.LastAnim.empty() || d.LastFlags != 0) {
-                            ImGui::Text("%s (0x%X)", d.LastAnim.c_str(), d.LastFlags);
+                            ImGui::Text("%s (0x%X %d,%d)", d.LastAnim.c_str(), d.LastFlags, d.LastDestX, d.LastDestY);
                         } else {
                             ImGui::TextDisabled("-");
                         }
                         ImGui::TableNextColumn();
                         ImGui::TextUnformatted(d.Path.c_str());
+                        ImGui::TableNextColumn();
+                        if ((d.Kind == "Boss" || d.Kind == "Rare") && !d.LastAnim.empty()) {
+                            if (ImGui::SmallButton("+ Cone")) {
+                                BossAttackProfile np;
+                                np.Name = ShortPathName(d.Path) + " " + d.LastAnim;
+                                np.BossMatch = ShortPathName(d.Path);
+                                np.AnimMatch = d.LastAnim;
+                                np.Shape = TelegraphShape::Cone;
+                                np.Size = 480.0f;
+                                np.Param = 68.0f;
+                                np.Color = ImVec4(0.12f, 1.0f, 0.48f, 0.94f);
+                                m_profiles.insert(m_profiles.begin(), std::move(np));
+                                dirtyProfiles = true;
+                            }
+                        }
+                        ImGui::PopID();
                     }
                     ImGui::EndTable();
                 }
             }
         }
 
-        if (dirty) {
-            m_s.Save(DirectoryPath());
-        }
+        if (dirtySettings) m_s.Save(DirectoryPath());
+        if (dirtyProfiles) BossProfileStore::Save(DirectoryPath(), m_profiles);
     }
 
     void DrawUI() override {
@@ -336,7 +481,6 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
 
-        // Detect area transitions and wipe stale entity state
         const uint64_t areaCounter = ctx()->Game.GetAreaChangeCounter();
         if (areaCounter != m_lastAreaCounter) {
             m_lastAreaCounter = areaCounter;
@@ -345,7 +489,6 @@ public:
 
         const float conv = ResolveWorldToGrid();
 
-        // Periodic entity discovery scan
         const auto now = std::chrono::steady_clock::now();
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastScanTime).count();
         if (elapsedMs >= m_s.ScanIntervalMs) {
@@ -359,25 +502,34 @@ public:
 
         const float timeSec = std::chrono::duration<float>(now.time_since_epoch()).count();
 
-        if (m_testRingOnPlayer) {
-            const PluginSDK::Entity player = ctx()->Entities.GetPlayer();
-            if (player.IsValid) {
-                float px = player.WorldX;
-                float py = player.WorldY;
-                float pz = player.WorldZ;
-                if (player.Components.Render != 0) {
-                    const PluginSDK::Render pr = ctx()->Components.ReadRender(player.Components.Render);
-                    if (pr.Valid) { px = pr.WorldX; py = pr.WorldY; pz = pr.WorldZ; }
-                }
-                DrawWorldCircle(dl, px, py, pz, 120.0f, ImVec4(0.1f, 1.0f, 0.3f, 0.95f), 3.0f, true);
+        // Fresh player world position for cast-start aim locking & test ring
+        float playerX = 0.0f, playerY = 0.0f, playerZ = 0.0f;
+        bool havePlayerPos = false;
+        const PluginSDK::Entity player = ctx()->Entities.GetPlayer();
+        if (player.IsValid) {
+            playerX = player.WorldX;
+            playerY = player.WorldY;
+            playerZ = player.WorldZ;
+            if (player.Components.Render != 0) {
+                const PluginSDK::Render pr = ctx()->Components.ReadRender(player.Components.Render);
+                if (pr.Valid) { playerX = pr.WorldX; playerY = pr.WorldY; playerZ = pr.WorldZ; }
             }
+            if (playerX == 0.0f && playerY == 0.0f) {
+                playerX = player.GridPositionX * conv;
+                playerY = player.GridPositionY * conv;
+            }
+            havePlayerPos = (playerX != 0.0f || playerY != 0.0f);
+        }
+
+        if (m_testRingOnPlayer && havePlayerPos) {
+            DrawWorldCircle(dl, playerX, playerY, playerZ, 120.0f, ImVec4(0.1f, 1.0f, 0.3f, 0.95f), 3.0f, true);
         }
 
         if (m_s.HazardsEnabled) {
             RenderHazards(dl, timeSec);
         }
         if (m_s.BossSkillsEnabled || m_s.RareSkillsEnabled || m_discoverEnabled) {
-            RenderMonsterSkills(dl, conv, timeSec);
+            RenderMonsterSkills(dl, conv, timeSec, havePlayerPos, playerX, playerY);
         }
         if (m_s.ProjectilesEnabled) {
             RenderProjectiles(dl);
@@ -406,8 +558,12 @@ private:
         float       X = 0.0f, Y = 0.0f, Z = 0.0f;
         float       TerrainH = 0.0f;
         float       ModelBoundsZ = 0.0f;
+        float       CastDirX = 1.0f, CastDirY = 0.0f;
+        bool        HasCastDir = false;
+        std::string ActiveAnim;
         std::string Label;
         std::string Path;
+        std::string PathLower;
         uint64_t    LastSeenScan = 0;
     };
 
@@ -428,6 +584,8 @@ private:
         int         Reaction = 0;
         std::string LastAnim;
         int         LastFlags = 0;
+        int         LastDestX = 0;
+        int         LastDestY = 0;
     };
 
     void ClearTracking() {
@@ -461,14 +619,16 @@ private:
             const PluginSDK::Positioned pos = ctx()->Components.ReadPositioned(e.Components.Positioned);
             if (pos.Valid) return pos.IsFriendly;
         }
-        // Fallback when Positioned component wasn't populated: faction 1 is friendly
         return (e.Reaction == 1);
     }
 
     void RecordDiscovery(const char* kind, const std::string& path, int reaction,
-                         const std::string& anim = {}, int flags = 0) {
+                         const std::string& anim = {}, int flags = 0, int dx = 0, int dy = 0) {
         if (!m_discoverEnabled || path.empty()) return;
-        auto it = m_discovery.find(path);
+        const std::string key = (std::string(kind) == "Boss" || std::string(kind) == "Rare") && !anim.empty()
+                                    ? (path + "|" + anim)
+                                    : path;
+        auto it = m_discovery.find(key);
         if (it == m_discovery.end()) {
             if (m_discovery.size() >= 300) return;
             DiscoveryEntry d;
@@ -477,10 +637,13 @@ private:
             d.Reaction = reaction;
             d.LastAnim = anim;
             d.LastFlags = flags;
-            m_discovery.emplace(path, std::move(d));
+            d.LastDestX = dx;
+            d.LastDestY = dy;
+            m_discovery.emplace(key, std::move(d));
         } else {
             if (!anim.empty()) it->second.LastAnim = anim;
             if (flags != 0)    it->second.LastFlags = flags;
+            if (dx != 0 || dy != 0) { it->second.LastDestX = dx; it->second.LastDestY = dy; }
         }
     }
 
@@ -504,7 +667,6 @@ private:
             if (!e.IsValid || e.IsSleeping) return true;
             if (e.EntityState == PluginSDK::EntityState::MonsterFriendly) return true;
 
-            // Fast skip for clearly non-combat entity types
             switch (e.EntityType) {
                 case PluginSDK::EntityType::Chest:
                 case PluginSDK::EntityType::NPC:
@@ -520,7 +682,6 @@ private:
                     break;
             }
 
-            // Resolve entity coordinates cleanly (do NOT drop entities whose WorldX/Y is still 0)
             float ex = e.WorldX;
             float ey = e.WorldY;
             if (ex == 0.0f && ey == 0.0f && (e.GridPositionX != 0.0f || e.GridPositionY != 0.0f)) {
@@ -534,8 +695,7 @@ private:
                 if (dx * dx + dy * dy > maxRangeSq) return true;
             }
 
-            // 1. Bosses (Rarity 3) & Rares (Rarity 2) — do NOT require Components.Actor != 0 yet;
-            //    Watch(e.Id) ensures the host keeps Actor/Render/Life populated.
+            // 1. Bosses (Rarity 3) & Rares (Rarity 2)
             if (e.EntityType == PluginSDK::EntityType::Monster) {
                 if (e.Rarity >= 2 &&
                     e.EntityState != PluginSDK::EntityState::PinnacleBossHidden &&
@@ -550,6 +710,7 @@ private:
                                 TrackedMonster m;
                                 m.Id           = e.Id;
                                 m.Path         = WideToAscii(e.Path);
+                                m.PathLower    = ToLowerAscii(m.Path);
                                 m.Label        = ShortPathName(m.Path);
                                 m.RenderAddr   = e.Components.Render ? e.Components.Render : e.RenderComponentAddress;
                                 m.ActorAddr    = e.Components.Actor;
@@ -583,7 +744,7 @@ private:
                 RecordDiscovery("Entity", WideToAscii(e.Path), e.Reaction);
             }
 
-            // 2. Hostile Projectiles (note: POEFixer marks projectiles as EntityState::Useless!)
+            // 2. Hostile Projectiles
             if (m_s.ProjectilesEnabled &&
                 (pathLow.find("/projectiles/") != std::string::npos ||
                  pathLow.find("projectile") != std::string::npos)) {
@@ -614,7 +775,7 @@ private:
                 return true;
             }
 
-            // 3. Volatiles, Bombs & Timed Hazards (skip GroundEffects plugin's own ground patches)
+            // 3. Volatiles, Bombs & Timed Hazards
             if (m_s.HazardsEnabled) {
                 const bool isGroundPatch =
                     pathLow.find("ground_effects") != std::string::npos ||
@@ -662,30 +823,23 @@ private:
             return true;
         });
 
-        // Prune & unwatch despawned entities
         for (auto it = m_projectiles.begin(); it != m_projectiles.end(); ) {
             if (it->second.LastSeenScan != m_scanSeq) {
                 ctx()->Entities.Unwatch(it->first);
                 it = m_projectiles.erase(it);
-            } else {
-                ++it;
-            }
+            } else ++it;
         }
         for (auto it = m_monsters.begin(); it != m_monsters.end(); ) {
             if (it->second.LastSeenScan != m_scanSeq) {
                 ctx()->Entities.Unwatch(it->first);
                 it = m_monsters.erase(it);
-            } else {
-                ++it;
-            }
+            } else ++it;
         }
         for (auto it = m_hazards.begin(); it != m_hazards.end(); ) {
             if (it->second.LastSeenScan != m_scanSeq) {
                 ctx()->Entities.Unwatch(it->first);
                 it = m_hazards.erase(it);
-            } else {
-                ++it;
-            }
+            } else ++it;
         }
 
         m_lastScanEntityCount = totalSeen;
@@ -693,6 +847,7 @@ private:
         m_lastScanMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
     }
 
+    // Projects a 3D ground circle
     void DrawWorldCircle(ImDrawList* dl, float wx, float wy, float wz, float radiusWorld,
                          const ImVec4& color, float thickness, bool fill) {
         const int segs = std::clamp(m_s.CircleSegments, 12, 48);
@@ -709,12 +864,94 @@ private:
         if (validCount < 3) return;
 
         if (fill) {
-            dl->AddConvexPolyFilled(pts, validCount, ApplyOpacity(color, m_s.GlobalOpacity, 0.25f));
+            dl->AddConvexPolyFilled(pts, validCount, ApplyOpacity(color, m_s.GlobalOpacity, 0.24f));
         }
         dl->AddPolyline(pts, validCount, DarkOutlineColor(0.75f * m_s.GlobalOpacity),
                         ImDrawFlags_Closed, thickness + 2.0f);
         dl->AddPolyline(pts, validCount, ApplyOpacity(color, m_s.GlobalOpacity, 1.0f),
                         ImDrawFlags_Closed, thickness);
+    }
+
+    // Projects a 3D ground directional cone/wedge starting at (wx, wy, wz) along (dirX, dirY)
+    void DrawWorldCone(ImDrawList* dl, float wx, float wy, float wz,
+                       float dirX, float dirY, float lengthWorld, float fullAngleDeg,
+                       const ImVec4& color, float thickness, bool fill) {
+        const float baseAngle = std::atan2(dirY, dirX);
+        const float halfRad = std::clamp(fullAngleDeg, 10.0f, 180.0f) * 0.5f * kDegToRad;
+        const int arcSegs = std::clamp(m_s.CircleSegments, 12, 36);
+
+        ImVec2 pts[40];
+        int n = 0;
+        float ox = 0.0f, oy = 0.0f;
+        if (!ctx()->Render.WorldToScreen(wx, wy, wz, ox, oy)) return;
+        pts[n++] = ImVec2(ox, oy);
+
+        for (int i = 0; i <= arcSegs && n < 40; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(arcSegs);
+            const float a = baseAngle - halfRad + (2.0f * halfRad) * t;
+            const float px = wx + std::cos(a) * lengthWorld;
+            const float py = wy + std::sin(a) * lengthWorld;
+            float sx = 0.0f, sy = 0.0f;
+            if (!ctx()->Render.WorldToScreen(px, py, wz, sx, sy)) continue;
+            pts[n++] = ImVec2(sx, sy);
+        }
+        if (n < 3) return;
+
+        if (fill) {
+            // Triangle fan from apex (always convex for <= 180 deg)
+            const ImU32 fillCol = ApplyOpacity(color, m_s.GlobalOpacity, 0.26f);
+            for (int i = 1; i + 1 < n; ++i) {
+                dl->AddTriangleFilled(pts[0], pts[i], pts[i + 1], fillCol);
+            }
+        }
+        dl->AddPolyline(pts, n, DarkOutlineColor(0.80f * m_s.GlobalOpacity),
+                        ImDrawFlags_Closed, thickness + 2.5f);
+        dl->AddPolyline(pts, n, ApplyOpacity(color, m_s.GlobalOpacity, 1.0f),
+                        ImDrawFlags_Closed, thickness);
+
+        // Subtle centerline showing exact aim axis
+        float cx = 0.0f, cy = 0.0f;
+        if (ctx()->Render.WorldToScreen(wx + dirX * lengthWorld, wy + dirY * lengthWorld, wz, cx, cy)) {
+            dl->AddLine(pts[0], ImVec2(cx, cy), ApplyOpacity(color, m_s.GlobalOpacity, 0.65f), 1.5f);
+        }
+    }
+
+    // Projects a 3D ground rectangular corridor / beam starting at (wx, wy, wz) along (dirX, dirY)
+    void DrawWorldLineBox(ImDrawList* dl, float wx, float wy, float wz,
+                          float dirX, float dirY, float lengthWorld, float widthWorld,
+                          const ImVec4& color, float thickness, bool fill) {
+        const float halfW = (std::max)(widthWorld * 0.5f, 15.0f);
+        const float perpX = -dirY * halfW;
+        const float perpY =  dirX * halfW;
+        const float endX  = wx + dirX * lengthWorld;
+        const float endY  = wy + dirY * lengthWorld;
+
+        const float corners[4][2] = {
+            { wx   + perpX, wy   + perpY },
+            { endX + perpX, endY + perpY },
+            { endX - perpX, endY - perpY },
+            { wx   - perpX, wy   - perpY },
+        };
+        ImVec2 pts[4];
+        for (int i = 0; i < 4; ++i) {
+            if (!ctx()->Render.WorldToScreen(corners[i][0], corners[i][1], wz, pts[i].x, pts[i].y)) {
+                return;
+            }
+        }
+        if (fill) {
+            dl->AddConvexPolyFilled(pts, 4, ApplyOpacity(color, m_s.GlobalOpacity, 0.28f));
+        }
+        dl->AddPolyline(pts, 4, DarkOutlineColor(0.80f * m_s.GlobalOpacity),
+                        ImDrawFlags_Closed, thickness + 2.5f);
+        dl->AddPolyline(pts, 4, ApplyOpacity(color, m_s.GlobalOpacity, 1.0f),
+                        ImDrawFlags_Closed, thickness);
+
+        float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+        if (ctx()->Render.WorldToScreen(wx, wy, wz, sx0, sy0) &&
+            ctx()->Render.WorldToScreen(endX, endY, wz, sx1, sy1)) {
+            dl->AddLine(ImVec2(sx0, sy0), ImVec2(sx1, sy1),
+                        ApplyOpacity(color, m_s.GlobalOpacity, 0.70f), 1.5f);
+        }
     }
 
     void RenderProjectiles(ImDrawList* dl) {
@@ -793,14 +1030,15 @@ private:
         }
     }
 
-    void RenderMonsterSkills(ImDrawList* dl, float conv, float timeSec) {
+    void RenderMonsterSkills(ImDrawList* dl, float conv, float timeSec,
+                             bool havePlayerPos, float playerX, float playerY) {
         std::string topBossBannerText;
+        ImVec4 topBannerColor = m_s.BossSkillColor;
 
         for (auto& kv : m_monsters) {
             if (m_drawnMonsters >= m_s.MaxMonsters) break;
             TrackedMonster& m = kv.second;
 
-            // Refresh missing component addresses from watched cache
             if (m.ActorAddr == 0 || m.RenderAddr == 0 || m.LifeAddr == 0) {
                 if (auto wc = ctx()->Entities.GetWatchedComponents(m.Id)) {
                     if (wc->Render) m.RenderAddr = wc->Render;
@@ -835,62 +1073,163 @@ private:
             const PluginSDK::ActorAction action = ctx()->Components.ReadActorAction(m.ActorAddr);
 
             const bool usingAbility = action.Valid && action.IsUsingAbility();
-            const bool attackAnim   = actor.Valid && !IsIdleOrMoveAnimation(actor.AnimationName);
+            const std::string curAnim = actor.Valid ? actor.AnimationName : std::string();
+            const bool attackAnim   = !IsIdleOrMoveAnimation(curAnim);
 
             if (m_discoverEnabled) {
                 RecordDiscovery(isBoss ? "Boss" : "Rare", m.Path, -1,
-                                actor.Valid ? actor.AnimationName : "",
-                                action.Valid ? action.Flags : 0);
+                                curAnim,
+                                action.Valid ? action.Flags : 0,
+                                action.Valid ? action.DestX : 0,
+                                action.Valid ? action.DestY : 0);
             }
 
             if ((isBoss && !m_s.BossSkillsEnabled) || (!isBoss && !m_s.RareSkillsEnabled)) continue;
-            if (!usingAbility && !attackAnim) continue;
+            if (!usingAbility && !attackAnim) {
+                m.ActiveAnim.clear();
+                m.HasCastDir = false;
+                continue;
+            }
 
             ++m_drawnMonsters;
-            const ImVec4& col = isBoss ? m_s.BossSkillColor : m_s.RareSkillColor;
-            const float targetRadius = isBoss ? m_s.BossTargetRadiusWorld : m_s.RareTargetRadiusWorld;
 
-            float bsx = 0.0f, bsy = 0.0f;
-            const bool bossOnScreen = ctx()->Render.WorldToScreen(m.X, m.Y, m.Z, bsx, bsy);
-
+            // Compute skill destination world point when available
             const bool hasDest = action.Valid && (action.DestX != 0 || action.DestY != 0);
-            if (hasDest && (m_s.ShowAimLine || m_s.ShowTargetCircle)) {
-                const float tx = static_cast<float>(action.DestX) * conv;
-                const float ty = static_cast<float>(action.DestY) * conv;
-                float tz = m.Z;
+            float tx = m.X, ty = m.Y, tz = m.Z;
+            bool destFarFromBoss = false;
+            if (hasDest) {
+                tx = static_cast<float>(action.DestX) * conv;
+                ty = static_cast<float>(action.DestY) * conv;
                 const float destH = ctx()->Terrain.GetTerrainHeight(action.DestX, action.DestY);
                 if (destH != 0.0f && m.TerrainH != 0.0f) {
                     const float sign = (std::fabs(m.Z - m.TerrainH) <= std::fabs(m.Z + m.TerrainH)) ? 1.0f : -1.0f;
                     tz = m.Z + (destH - m.TerrainH) * sign;
                 }
-
-                float tsx = 0.0f, tsy = 0.0f;
-                const bool targetOnScreen = ctx()->Render.WorldToScreen(tx, ty, tz, tsx, tsy);
-
-                if (m_s.ShowTargetCircle) {
-                    const float pulse = 1.0f + 0.06f * std::sin(timeSec * 12.0f);
-                    DrawWorldCircle(dl, tx, ty, tz, targetRadius * pulse, col, m_s.SkillLineThicknessPx, true);
-                    if (targetOnScreen) {
-                        const float xSz = 8.0f;
-                        const ImU32 c32 = ApplyOpacity(col, m_s.GlobalOpacity);
-                        dl->AddLine(ImVec2(tsx - xSz, tsy - xSz), ImVec2(tsx + xSz, tsy + xSz), c32, 2.5f);
-                        dl->AddLine(ImVec2(tsx - xSz, tsy + xSz), ImVec2(tsx + xSz, tsy - xSz), c32, 2.5f);
-                    }
-                }
-
-                if (m_s.ShowAimLine && bossOnScreen && targetOnScreen) {
-                    dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
-                                DarkOutlineColor(0.8f * m_s.GlobalOpacity),
-                                m_s.SkillLineThicknessPx + 2.5f);
-                    dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
-                                ApplyOpacity(col, m_s.GlobalOpacity),
-                                m_s.SkillLineThicknessPx);
+                const float ddx = tx - m.X;
+                const float ddy = ty - m.Y;
+                const float dlen = std::hypot(ddx, ddy);
+                if (dlen > 15.0f) {
+                    m.CastDirX = ddx / dlen;
+                    m.CastDirY = ddy / dlen;
+                    m.HasCastDir = true;
+                    destFarFromBoss = true;
                 }
             }
 
-            const std::string skillName = actor.Valid && !actor.AnimationName.empty()
-                                              ? CleanAnimationLabel(actor.AnimationName)
-                                              : std::string("CASTING");
+            // Lock cast direction toward player at cast start when boss omits DestX/DestY
+            const bool newCast = (curAnim != m.ActiveAnim);
+            if (newCast) {
+                m.ActiveAnim = curAnim;
+                if (!destFarFromBoss && havePlayerPos) {
+                    const float pdx = playerX - m.X;
+                    const float pdy = playerY - m.Y;
+                    const float plen = std::hypot(pdx, pdy);
+                    if (plen > 5.0f) {
+                        m.CastDirX = pdx / plen;
+                        m.CastDirY = pdy / plen;
+                        m.HasCastDir = true;
+                    }
+                }
+            } else if (!m.HasCastDir && havePlayerPos) {
+                const float pdx = playerX - m.X;
+                const float pdy = playerY - m.Y;
+                const float plen = std::hypot(pdx, pdy);
+                if (plen > 5.0f) {
+                    m.CastDirX = pdx / plen;
+                    m.CastDirY = pdy / plen;
+                    m.HasCastDir = true;
+                }
+            }
+
+            // Match per-boss attack profile
+            const BossAttackProfile* prof = nullptr;
+            if (m_s.UseBossProfiles) {
+                prof = BossProfileStore::FindMatch(m_profiles, m.PathLower, ToLowerAscii(curAnim));
+            }
+
+            const ImVec4 col = prof ? prof->Color : (isBoss ? m_s.BossSkillColor : m_s.RareSkillColor);
+            const float pulse = 1.0f + 0.05f * std::sin(timeSec * 12.0f);
+
+            float bsx = 0.0f, bsy = 0.0f;
+            const bool bossOnScreen = ctx()->Render.WorldToScreen(m.X, m.Y, m.Z, bsx, bsy);
+
+            // Render matched profile shape OR smart fallback
+            if (prof) {
+                switch (prof->Shape) {
+                    case TelegraphShape::Cone:
+                        if (m.HasCastDir) {
+                            DrawWorldCone(dl, m.X, m.Y, m.Z, m.CastDirX, m.CastDirY,
+                                          prof->Size, prof->Param, col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                        }
+                        break;
+                    case TelegraphShape::Line:
+                        if (m.HasCastDir) {
+                            DrawWorldLineBox(dl, m.X, m.Y, m.Z, m.CastDirX, m.CastDirY,
+                                             prof->Size, prof->Param, col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                        }
+                        break;
+                    case TelegraphShape::Nova:
+                        DrawWorldCircle(dl, m.X, m.Y, m.Z, prof->Size * pulse,
+                                        col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                        break;
+                    case TelegraphShape::Circle: {
+                        const float cx = destFarFromBoss ? tx : (m.HasCastDir ? m.X + m.CastDirX * 180.0f : m.X);
+                        const float cy = destFarFromBoss ? ty : (m.HasCastDir ? m.Y + m.CastDirY * 180.0f : m.Y);
+                        const float cz = destFarFromBoss ? tz : m.Z;
+                        DrawWorldCircle(dl, cx, cy, cz, prof->Size * pulse,
+                                        col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                        float tsx = 0.0f, tsy = 0.0f;
+                        if (ctx()->Render.WorldToScreen(cx, cy, cz, tsx, tsy)) {
+                            if (m_s.ShowAimLine && bossOnScreen) {
+                                dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
+                                            DarkOutlineColor(0.8f * m_s.GlobalOpacity), m_s.SkillLineThicknessPx + 2.0f);
+                                dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
+                                            ApplyOpacity(col, m_s.GlobalOpacity), m_s.SkillLineThicknessPx);
+                            }
+                            const float xSz = 8.0f;
+                            const ImU32 c32 = ApplyOpacity(col, m_s.GlobalOpacity);
+                            dl->AddLine(ImVec2(tsx - xSz, tsy - xSz), ImVec2(tsx + xSz, tsy + xSz), c32, 2.5f);
+                            dl->AddLine(ImVec2(tsx - xSz, tsy + xSz), ImVec2(tsx + xSz, tsy - xSz), c32, 2.5f);
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // No specific profile matched
+                if (destFarFromBoss && (m_s.ShowAimLine || m_s.ShowTargetCircle)) {
+                    const float targetRadius = isBoss ? m_s.BossTargetRadiusWorld : m_s.RareTargetRadiusWorld;
+                    float tsx = 0.0f, tsy = 0.0f;
+                    const bool targetOnScreen = ctx()->Render.WorldToScreen(tx, ty, tz, tsx, tsy);
+
+                    if (m_s.ShowTargetCircle) {
+                        DrawWorldCircle(dl, tx, ty, tz, targetRadius * pulse,
+                                        col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                        if (targetOnScreen) {
+                            const float xSz = 8.0f;
+                            const ImU32 c32 = ApplyOpacity(col, m_s.GlobalOpacity);
+                            dl->AddLine(ImVec2(tsx - xSz, tsy - xSz), ImVec2(tsx + xSz, tsy + xSz), c32, 2.5f);
+                            dl->AddLine(ImVec2(tsx - xSz, tsy + xSz), ImVec2(tsx + xSz, tsy - xSz), c32, 2.5f);
+                        }
+                    }
+                    if (m_s.ShowAimLine && bossOnScreen && targetOnScreen) {
+                        dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
+                                    DarkOutlineColor(0.8f * m_s.GlobalOpacity),
+                                    m_s.SkillLineThicknessPx + 2.5f);
+                        dl->AddLine(ImVec2(bsx, bsy), ImVec2(tsx, tsy),
+                                    ApplyOpacity(col, m_s.GlobalOpacity),
+                                    m_s.SkillLineThicknessPx);
+                    }
+                } else if (m_s.FallbackConeWhenNoDest && m.HasCastDir) {
+                    // Fallback directional cone for bosses/rares casting without DestX/DestY
+                    const float len = isBoss ? m_s.FallbackConeLength : (m_s.FallbackConeLength * 0.7f);
+                    DrawWorldCone(dl, m.X, m.Y, m.Z, m.CastDirX, m.CastDirY,
+                                  len, m_s.FallbackConeAngleDeg, col, m_s.SkillLineThicknessPx, m_s.FillTelegraphs);
+                }
+            }
+
+            const std::string skillName = prof && !prof->Name.empty()
+                                              ? prof->Name
+                                              : (!curAnim.empty() ? CleanAnimationLabel(curAnim) : std::string("CASTING"));
 
             if (m_s.ShowOverheadCastLabel && bossOnScreen) {
                 char buf[96];
@@ -911,6 +1250,7 @@ private:
 
             if (isBoss && m_s.ShowTopBossBanner && topBossBannerText.empty()) {
                 topBossBannerText = "BOSS CAST: " + m.Label + "  ->  " + skillName;
+                topBannerColor = col;
             }
         }
 
@@ -926,7 +1266,7 @@ private:
                                   6.0f);
                 dl->AddRect(ImVec2(bx - 14.0f, by - 7.0f),
                             ImVec2(bx + sz.x + 14.0f, by + sz.y + 7.0f),
-                            ApplyOpacity(m_s.BossSkillColor, m_s.GlobalOpacity),
+                            ApplyOpacity(topBannerColor, m_s.GlobalOpacity),
                             6.0f, 0, 2.0f);
                 DrawOutlinedText(dl, ImVec2(bx, by),
                                  ApplyOpacity(ImVec4(1.0f, 0.92f, 0.75f, 1.0f), m_s.GlobalOpacity),
@@ -984,7 +1324,7 @@ private:
             ++m_drawnHazards;
 
             DrawWorldCircle(dl, h.X, h.Y, h.Z, m_s.HazardRadiusWorld * pulse,
-                            m_s.HazardColor, m_s.HazardThicknessPx, true);
+                            m_s.HazardColor, m_s.HazardThicknessPx, m_s.FillTelegraphs);
 
             if (m_s.HazardShowTrajectory && h.HasVelocity) {
                 const float ex = h.X + h.VelX * 220.0f;
@@ -1008,6 +1348,7 @@ private:
     }
 
     DangerAlertSettings m_s;
+    std::vector<BossAttackProfile> m_profiles;
     std::vector<std::string> m_hazardKeywords;
 
     std::unordered_map<uint32_t, TrackedProjectile> m_projectiles;
@@ -1046,6 +1387,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "DangerAlert",
     "Danger Alert",
-    "1.0.1",
+    "1.1.0",
     "kokochan7",
-    "Tracks hostile projectiles with trajectories, boss and rare skill casts/targets, and volatile/bomb hazards.")
+    "Tracks hostile projectiles, per-boss directional cones/beams/slams/novas, and volatile/bomb hazards.")
